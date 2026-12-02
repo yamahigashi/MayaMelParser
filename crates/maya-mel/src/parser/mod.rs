@@ -11,6 +11,7 @@ pub(crate) mod decode;
 mod engine;
 pub(crate) mod light;
 pub(crate) mod remap;
+mod windows_mapping;
 
 #[cfg(test)]
 #[path = "tests/mod.rs"]
@@ -85,6 +86,9 @@ pub enum SourceEncoding {
     Utf8,
     Cp932,
     Gbk,
+    Cp949,
+    Cp950,
+    Windows1252,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

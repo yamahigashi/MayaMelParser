@@ -1,4 +1,4 @@
-use encoding_rs::{DecoderResult, Encoding, GBK, SHIFT_JIS};
+use encoding_rs::{Encoding, GBK, SHIFT_JIS};
 use std::borrow::Cow;
 use std::str::Utf8Error;
 use std::sync::Arc;
@@ -26,10 +26,6 @@ enum OffsetMapKind {
     Identity {
         len: usize,
     },
-    Indexed {
-        decoded_to_source: Box<[u32]>,
-        source_to_decoded: Arc<[u32]>,
-    },
     Sparse {
         source_len: usize,
         display_len: usize,
@@ -49,55 +45,11 @@ impl OffsetMap {
         }
     }
 
-    fn from_decoded_text(text: &str, source_len: usize, encoding: SourceEncoding) -> Option<Self> {
-        let mut decoded_to_source = vec![0; text.len() + 1];
-        let mut source_to_decoded = vec![0; source_len + 1];
-        let mut decoded_offset = 0usize;
-        let mut source_offset = 0usize;
-
-        for ch in text.chars() {
-            let decoded_len = ch.len_utf8();
-            let source_char_len = source_len_for_char(ch, encoding)?;
-            let source_end = source_offset.saturating_add(source_char_len);
-            let decoded_end = decoded_offset.saturating_add(decoded_len);
-            for step in 1..=decoded_len {
-                decoded_to_source[decoded_offset + step] =
-                    u32::try_from(source_end).unwrap_or(u32::MAX);
-            }
-            for step in 1..=source_char_len {
-                source_to_decoded[source_offset + step] =
-                    u32::try_from(decoded_end).unwrap_or(u32::MAX);
-            }
-            decoded_offset += decoded_len;
-            source_offset = source_end;
-        }
-
-        if source_offset != source_len {
-            return None;
-        }
-
-        decoded_to_source[text.len()] = u32::try_from(source_len).unwrap_or(u32::MAX);
-        source_to_decoded[source_len] = u32::try_from(text.len()).unwrap_or(u32::MAX);
-        Some(Self {
-            kind: OffsetMapKind::Indexed {
-                decoded_to_source: decoded_to_source.into_boxed_slice(),
-                source_to_decoded: Arc::from(source_to_decoded),
-            },
-        })
-    }
-
     fn map_offset(&self, offset: u32) -> u32 {
         match &self.kind {
             OffsetMapKind::Identity { len } => {
                 u32::try_from(usize::try_from(offset).unwrap_or(*len).min(*len)).unwrap_or(u32::MAX)
             }
-            OffsetMapKind::Indexed {
-                decoded_to_source, ..
-            } => decoded_to_source
-                .get(offset as usize)
-                .copied()
-                .or_else(|| decoded_to_source.last().copied())
-                .unwrap_or(offset),
             OffsetMapKind::Sparse {
                 source_len,
                 display_len,
@@ -116,11 +68,6 @@ impl OffsetMap {
     pub(crate) fn source_map(&self) -> mel_syntax::SourceMap {
         match &self.kind {
             OffsetMapKind::Identity { len } => mel_syntax::SourceMap::identity(*len),
-            OffsetMapKind::Indexed {
-                source_to_decoded, ..
-            } => {
-                mel_syntax::SourceMap::from_shared_source_to_display(Arc::clone(source_to_decoded))
-            }
             OffsetMapKind::Sparse {
                 source_len,
                 display_len,
@@ -198,7 +145,6 @@ pub(crate) fn decode_source_with_encoding(
         };
     }
 
-    let encoding_rs = encoding_rs_encoding(encoding);
     if Encoding::ascii_valid_up_to(input) == input.len() {
         let text = std::str::from_utf8(input).unwrap_or_default();
         return DecodedSource {
@@ -209,15 +155,7 @@ pub(crate) fn decode_source_with_encoding(
         };
     }
 
-    let (text, _, had_errors) = encoding_rs.decode(input);
-    let offset_map = if had_errors {
-        OffsetMap::from_decoded_text(text.as_ref(), input.len(), encoding)
-            .unwrap_or_else(|| OffsetMap::identity(text.len()))
-    } else {
-        OffsetMap::from_ascii_compatible_text(input, text.as_ref(), encoding)
-            .or_else(|| OffsetMap::from_decoded_text(text.as_ref(), input.len(), encoding))
-            .unwrap_or_else(|| OffsetMap::identity(text.len()))
-    };
+    let (text, offset_map, had_errors) = decode_characters(input, encoding);
     let diagnostics = if had_errors {
         vec![DecodeDiagnostic {
             message: format!(
@@ -233,7 +171,7 @@ pub(crate) fn decode_source_with_encoding(
 
     DecodedSource {
         encoding,
-        text,
+        text: Cow::Owned(text),
         offset_map,
         diagnostics,
     }
@@ -329,10 +267,10 @@ fn decode_utf8_lossy_sample_rank(sample: &[u8]) -> (u8, usize, u8) {
 }
 
 fn decode_non_utf8_sample_rank(sample: &[u8], encoding: SourceEncoding) -> (u8, usize, u8) {
-    let (text, _, had_errors) = encoding_rs_encoding(encoding).decode(sample);
+    let decoded = decode_source_with_encoding(sample, encoding);
     (
-        u8::from(had_errors),
-        suspicious_text_score(text.as_ref()),
+        u8::from(!decoded.diagnostics.is_empty()),
+        suspicious_text_score(&decoded.text),
         decode_encoding_bias(encoding),
     )
 }
@@ -342,6 +280,9 @@ fn decode_encoding_bias(encoding: SourceEncoding) -> u8 {
         SourceEncoding::Cp932 => 0,
         SourceEncoding::Gbk => 1,
         SourceEncoding::Utf8 => 2,
+        SourceEncoding::Cp949 => 3,
+        SourceEncoding::Cp950 => 4,
+        SourceEncoding::Windows1252 => 5,
     }
 }
 
@@ -367,7 +308,7 @@ fn decode_lossy_utf8_with_error(
     let end = error
         .error_len()
         .map_or(input.len() as u32, |len| start + len as u32);
-    let (text, offset_map) = decode_lossy_utf8_text_and_offset_map(input);
+    let (text, offset_map, _) = decode_characters(input, SourceEncoding::Utf8);
 
     DecodedSource {
         encoding: SourceEncoding::Utf8,
@@ -380,183 +321,105 @@ fn decode_lossy_utf8_with_error(
     }
 }
 
-fn decode_lossy_utf8_text_and_offset_map(input: &[u8]) -> (String, OffsetMap) {
-    let mut text = String::new();
-    let mut decoded_to_source = vec![0];
-    let mut source_to_decoded = vec![0; input.len() + 1];
-    let mut source_offset = 0usize;
-
-    while source_offset < input.len() {
-        match std::str::from_utf8(&input[source_offset..]) {
-            Ok(valid) => {
-                for ch in valid.chars() {
-                    append_decoded_char_mapping(
-                        &mut text,
-                        &mut decoded_to_source,
-                        &mut source_to_decoded,
-                        source_offset,
-                        ch.len_utf8(),
-                        ch,
-                    );
-                    source_offset += ch.len_utf8();
-                }
-                break;
-            }
-            Err(error) => {
-                let valid_up_to = error.valid_up_to();
-                if valid_up_to > 0 {
-                    let valid =
-                        std::str::from_utf8(&input[source_offset..source_offset + valid_up_to])
-                            .unwrap_or_default();
-                    for ch in valid.chars() {
-                        append_decoded_char_mapping(
-                            &mut text,
-                            &mut decoded_to_source,
-                            &mut source_to_decoded,
-                            source_offset,
-                            ch.len_utf8(),
-                            ch,
-                        );
-                        source_offset += ch.len_utf8();
-                    }
-                }
-
-                let invalid_len = error.error_len().unwrap_or(input.len() - source_offset);
-                append_decoded_char_mapping(
-                    &mut text,
-                    &mut decoded_to_source,
-                    &mut source_to_decoded,
-                    source_offset,
-                    invalid_len,
-                    char::REPLACEMENT_CHARACTER,
-                );
-                source_offset += invalid_len;
-            }
+fn decode_characters(input: &[u8], encoding: SourceEncoding) -> (String, OffsetMap, bool) {
+    let mut text = String::with_capacity(input.len());
+    let mut edits = Vec::new();
+    let mut offset = 0;
+    let mut had_errors = false;
+    while offset < input.len() {
+        let bytes = &input[offset..];
+        let ascii = Encoding::ascii_valid_up_to(bytes);
+        if ascii > 0 {
+            text.push_str(std::str::from_utf8(&bytes[..ascii]).expect("ASCII run"));
+            offset += ascii;
+            continue;
         }
+        let width = character_width(bytes, encoding);
+        let start = text.len();
+        let ch = decode_character(&bytes[..width], encoding).unwrap_or_else(|| {
+            had_errors = true;
+            match encoding {
+                SourceEncoding::Utf8 => char::REPLACEMENT_CHARACTER,
+                SourceEncoding::Cp932 if width == 2 => '・',
+                _ => '?',
+            }
+        });
+        text.push(ch);
+        if width != ch.len_utf8() || (encoding == SourceEncoding::Utf8 && width > 1) {
+            edits.push(SourceMapEdit::new(
+                offset as u32,
+                (offset + width) as u32,
+                start as u32,
+                text.len() as u32,
+            ));
+        }
+        offset += width;
     }
-
-    (
-        text,
+    let map = if edits.is_empty() {
+        OffsetMap::identity(input.len())
+    } else {
         OffsetMap {
-            kind: OffsetMapKind::Indexed {
-                decoded_to_source: decoded_to_source.into_boxed_slice(),
-                source_to_decoded: Arc::from(source_to_decoded),
-            },
-        },
-    )
-}
-
-fn append_decoded_char_mapping(
-    text: &mut String,
-    decoded_to_source: &mut Vec<u32>,
-    source_to_decoded: &mut [u32],
-    source_start: usize,
-    source_len: usize,
-    ch: char,
-) {
-    let decoded_start = text.len();
-    let source_end = source_start + source_len;
-
-    text.push(ch);
-    let decoded_end = text.len();
-    decoded_to_source.resize(decoded_end + 1, source_end as u32);
-    for mapped in decoded_to_source
-        .iter_mut()
-        .take(decoded_end + 1)
-        .skip(decoded_start + 1)
-    {
-        *mapped = source_end as u32;
-    }
-
-    for mapped in source_to_decoded
-        .iter_mut()
-        .take(source_end + 1)
-        .skip(source_start + 1)
-    {
-        *mapped = decoded_end as u32;
-    }
-}
-
-impl OffsetMap {
-    fn from_ascii_compatible_text(
-        input: &[u8],
-        text: &str,
-        encoding: SourceEncoding,
-    ) -> Option<Self> {
-        let mut source_offset = 0usize;
-        let mut display_offset = 0usize;
-        let mut edits = Vec::new();
-
-        while source_offset < input.len() || display_offset < text.len() {
-            let ascii_run = Encoding::ascii_valid_up_to(&input[source_offset..]);
-            if ascii_run > 0 {
-                source_offset += ascii_run;
-                display_offset += ascii_run;
-                continue;
-            }
-
-            let run_display_end = next_ascii_display_boundary(text, display_offset);
-            let display_len = run_display_end.saturating_sub(display_offset);
-            let display_run = &text[display_offset..run_display_end];
-            let source_len =
-                source_len_for_decoded_run(&input[source_offset..], display_run, encoding)?;
-            if source_len != display_len {
-                edits.push(SourceMapEdit::new(
-                    u32::try_from(source_offset).unwrap_or(u32::MAX),
-                    u32::try_from(source_offset + source_len).unwrap_or(u32::MAX),
-                    u32::try_from(display_offset).unwrap_or(u32::MAX),
-                    u32::try_from(run_display_end).unwrap_or(u32::MAX),
-                ));
-            }
-            source_offset += source_len;
-            display_offset = run_display_end;
-        }
-
-        if source_offset != input.len() || display_offset != text.len() {
-            return None;
-        }
-
-        if edits.is_empty() && input.len() == text.len() {
-            return Some(Self::identity(text.len()));
-        }
-
-        Some(Self {
             kind: OffsetMapKind::Sparse {
                 source_len: input.len(),
                 display_len: text.len(),
-                edits: Arc::from(edits),
+                edits: edits.into(),
             },
-        })
-    }
-}
-
-fn next_ascii_display_boundary(text: &str, display_offset: usize) -> usize {
-    let mut end = display_offset;
-    for ch in text[display_offset..].chars() {
-        if ch.is_ascii() {
-            break;
         }
-        end += ch.len_utf8();
-    }
-    end
+    };
+    (text, map, had_errors)
 }
 
-fn source_len_for_decoded_run(
-    input: &[u8],
-    display_run: &str,
-    encoding: SourceEncoding,
-) -> Option<usize> {
-    let mut decoder = encoding_rs_encoding(encoding).new_decoder_without_bom_handling();
-    let mut output = vec![0; display_run.len()];
-    let (result, read, written) =
-        decoder.decode_to_utf8_without_replacement(input, &mut output, false);
-
-    match result {
-        DecoderResult::InputEmpty | DecoderResult::OutputFull => (written == display_run.len()
-            && &output[..written] == display_run.as_bytes())
-        .then_some(read),
-        DecoderResult::Malformed(_, _) => None,
+pub(super) fn character_width(bytes: &[u8], encoding: SourceEncoding) -> usize {
+    let first = bytes[0];
+    let lead = match encoding {
+        SourceEncoding::Utf8 => {
+            let width = match first {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => return 1,
+            };
+            let prefix = &bytes[..width.min(bytes.len())];
+            return match std::str::from_utf8(prefix) {
+                Ok(_) => width,
+                Err(error) => error.error_len().unwrap_or(prefix.len()),
+            };
+        }
+        SourceEncoding::Cp932 => matches!(first, 0x81..=0x9f | 0xe0..=0xfc),
+        SourceEncoding::Gbk | SourceEncoding::Cp949 | SourceEncoding::Cp950 => {
+            (0x81..=0xfe).contains(&first)
+        }
+        SourceEncoding::Windows1252 => false,
+    };
+    if lead && bytes.get(1).is_some_and(|&b| b != 10) {
+        2
+    } else {
+        1
     }
+}
+
+fn decode_character(bytes: &[u8], encoding: SourceEncoding) -> Option<char> {
+    if encoding == SourceEncoding::Utf8 {
+        return std::str::from_utf8(bytes).ok()?.chars().next();
+    }
+    if bytes == [0x80] && matches!(encoding, SourceEncoding::Cp949 | SourceEncoding::Cp950) {
+        return Some(char::from(0x80));
+    }
+    if let [lead, trail] = *bytes {
+        let pair = u16::from_be_bytes([lead, trail]);
+        if let Some(mapped) = super::windows_mapping::override_mapping(encoding, pair) {
+            return mapped;
+        }
+    }
+    let mut decoder = encoding_rs_encoding(encoding).new_decoder_without_bom_handling();
+    let mut output = [0; 8];
+    let (result, _, written) = decoder.decode_to_utf8_without_replacement(bytes, &mut output, true);
+    if result != encoding_rs::DecoderResult::InputEmpty {
+        return None;
+    }
+    let mut chars = std::str::from_utf8(&output[..written]).ok()?.chars();
+    let ch = chars.next()?;
+    chars.next().is_none().then_some(ch)
 }
 
 impl SourceEncoding {
@@ -566,6 +429,9 @@ impl SourceEncoding {
             Self::Utf8 => "utf-8",
             Self::Cp932 => "cp932",
             Self::Gbk => "gbk",
+            Self::Cp949 => "cp949",
+            Self::Cp950 => "cp950",
+            Self::Windows1252 => "windows-1252",
         }
     }
 }
@@ -575,16 +441,8 @@ fn encoding_rs_encoding(encoding: SourceEncoding) -> &'static Encoding {
         SourceEncoding::Utf8 => encoding_rs::UTF_8,
         SourceEncoding::Cp932 => SHIFT_JIS,
         SourceEncoding::Gbk => GBK,
+        SourceEncoding::Cp949 => encoding_rs::EUC_KR,
+        SourceEncoding::Cp950 => encoding_rs::BIG5,
+        SourceEncoding::Windows1252 => encoding_rs::WINDOWS_1252,
     }
-}
-
-fn source_len_for_char(ch: char, encoding: SourceEncoding) -> Option<usize> {
-    if matches!(encoding, SourceEncoding::Utf8) {
-        return Some(ch.len_utf8());
-    }
-
-    let mut text = String::new();
-    text.push(ch);
-    let (encoded, _, had_errors) = encoding_rs_encoding(encoding).encode(&text);
-    (!had_errors).then(|| encoded.len())
 }

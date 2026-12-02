@@ -2,12 +2,11 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::{fs, io, ops::Range, path::Path};
 
-use encoding_rs::{Encoding, GBK, SHIFT_JIS};
 use mel_syntax::{SourceMap, SourceView, TextRange, text_range};
 
 use crate::{
     DecodeDiagnostic, ParseBudgets, ParseError, SourceEncoding, budget_error,
-    decode::{OffsetMap, decode_source_auto, decode_source_with_encoding},
+    decode::{OffsetMap, character_width, decode_source_auto, decode_source_with_encoding},
     text_len_range,
 };
 
@@ -179,10 +178,7 @@ fn slice_range(bytes: &[u8], range: TextRange) -> &[u8] {
 }
 
 fn decode_bytes_lossy(bytes: &[u8], encoding: SourceEncoding) -> Cow<'_, str> {
-    if matches!(encoding, SourceEncoding::Utf8) {
-        return String::from_utf8_lossy(bytes);
-    }
-    encoding_rs_encoding(encoding).decode(bytes).0
+    decode_source_with_encoding(bytes, encoding).text
 }
 
 fn decode_bytes_with_diagnostics(
@@ -190,44 +186,22 @@ fn decode_bytes_with_diagnostics(
     encoding: SourceEncoding,
     range: TextRange,
 ) -> DecodedLightSlice<'_> {
-    if matches!(encoding, SourceEncoding::Utf8) {
-        return match std::str::from_utf8(bytes) {
-            Ok(text) => DecodedLightSlice {
-                text: Cow::Borrowed(text),
-                diagnostics: Vec::new(),
-            },
-            Err(_) => DecodedLightSlice {
-                text: String::from_utf8_lossy(bytes),
-                diagnostics: vec![DecodeDiagnostic {
-                    message: "source slice is not valid UTF-8; decoded lossily".into(),
-                    range,
-                }],
-            },
+    let decoded = decode_source_with_encoding(bytes, encoding);
+    let mut diagnostics = decoded.diagnostics;
+    for diagnostic in &mut diagnostics {
+        diagnostic.message = match encoding {
+            SourceEncoding::Utf8 => "source slice is not valid UTF-8; decoded lossily".into(),
+            _ => format!(
+                "source slice is not valid {}; decoded with replacement",
+                encoding.label()
+            )
+            .into(),
         };
+        diagnostic.range = range;
     }
-
-    let (text, _, had_errors) = encoding_rs_encoding(encoding).decode(bytes);
     DecodedLightSlice {
-        text,
-        diagnostics: had_errors
-            .then(|| DecodeDiagnostic {
-                message: format!(
-                    "source slice is not valid {}; decoded with replacement",
-                    encoding.label()
-                )
-                .into(),
-                range,
-            })
-            .into_iter()
-            .collect(),
-    }
-}
-
-fn encoding_rs_encoding(encoding: SourceEncoding) -> &'static Encoding {
-    match encoding {
-        SourceEncoding::Utf8 => encoding_rs::UTF_8,
-        SourceEncoding::Cp932 => SHIFT_JIS,
-        SourceEncoding::Gbk => GBK,
+        text: decoded.text,
+        diagnostics,
     }
 }
 
@@ -921,21 +895,11 @@ fn shared_report_from_summary(
 }
 
 fn detect_light_source_encoding(input: &[u8]) -> SourceEncoding {
-    if ascii_header_declares_codeset_932(input) {
-        return SourceEncoding::Cp932;
-    }
     if std::str::from_utf8(input).is_ok() {
         SourceEncoding::Utf8
     } else {
         SourceEncoding::Cp932
     }
-}
-
-fn ascii_header_declares_codeset_932(input: &[u8]) -> bool {
-    let limit = input.len().min(4096);
-    input[..limit]
-        .windows(b"Codeset: 932".len())
-        .any(|window| window.eq_ignore_ascii_case(b"Codeset: 932"))
 }
 
 #[derive(Default)]
@@ -2612,11 +2576,7 @@ impl<'a> ByteLightScanner<'a> {
         if first < 0x80 {
             return offset + 1;
         }
-        let len = match self.encoding {
-            SourceEncoding::Utf8 => utf8_sequence_len(first, &self.bytes[offset..]),
-            SourceEncoding::Cp932 => multibyte_len_cp932(first, self.byte_at(offset + 1)),
-            SourceEncoding::Gbk => multibyte_len_gbk(first, self.byte_at(offset + 1)),
-        };
+        let len = character_width(&self.bytes[offset..], self.encoding);
         offset.saturating_add(len).min(self.bytes.len())
     }
 
@@ -2860,39 +2820,6 @@ fn looks_numeric_like_bytes(text: &[u8]) -> bool {
     }
     trimmed[0].is_ascii_digit()
         || (trimmed.starts_with(b".") && trimmed.get(1).is_some_and(|ch| ch.is_ascii_digit()))
-}
-
-fn utf8_sequence_len(first: u8, bytes: &[u8]) -> usize {
-    let len = if first & 0b1110_0000 == 0b1100_0000 {
-        2
-    } else if first & 0b1111_0000 == 0b1110_0000 {
-        3
-    } else if first & 0b1111_1000 == 0b1111_0000 {
-        4
-    } else {
-        1
-    };
-    if bytes.len() >= len
-        && bytes[1..len]
-            .iter()
-            .all(|byte| byte & 0b1100_0000 == 0b1000_0000)
-    {
-        len
-    } else {
-        1
-    }
-}
-
-fn multibyte_len_cp932(first: u8, second: Option<u8>) -> usize {
-    let is_lead = matches!(first, 0x81..=0x9F | 0xE0..=0xFC);
-    let is_trail = second.is_some_and(|byte| matches!(byte, 0x40..=0x7E | 0x80..=0xFC));
-    if is_lead && is_trail { 2 } else { 1 }
-}
-
-fn multibyte_len_gbk(first: u8, second: Option<u8>) -> usize {
-    let is_lead = matches!(first, 0x81..=0xFE);
-    let is_trail = second.is_some_and(|byte| matches!(byte, 0x40..=0x7E | 0x80..=0xFE));
-    if is_lead && is_trail { 2 } else { 1 }
 }
 
 #[cfg(test)]
