@@ -579,7 +579,6 @@ impl<'a> FlowLintAnalyzer<'a> {
             | Expr::Ternary {
                 condition: lhs,
                 then_expr: rhs,
-                else_expr: _,
                 ..
             } => {
                 self.walk_expr(lhs, current_scope, state);
