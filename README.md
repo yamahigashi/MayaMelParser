@@ -133,8 +133,6 @@ Important design choices:
 - spans are carried through syntax and diagnostics
 - a lightweight path exists alongside the full parse surface for large inputs
 
-Design details live in [.agents/docs/architecture.md](.agents/docs/architecture.md).
-
 ## Repository Layout
 
 - `crates/maya-mel`: public library crate

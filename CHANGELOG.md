@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.0] - 2026-12-02
+
+- Breaking: add `Cp949`, `Cp950`, and `Windows1252` to `SourceEncoding`. Exhaustive matches on `SourceEncoding` need new arms. Automatic detection still selects only UTF-8, CP932, and GBK; pass the new encodings explicitly.
+- Breaking: legacy encodings now decode with the Windows code page tables, so decoded text can differ from 0.1.x. GBK no longer decodes four-byte GB18030 sequences.
+- Breaking: an explicitly selected legacy encoding no longer switches to UTF-8 or UTF-16 when the input starts with a byte order mark.
+- Keep the full decoder and the lightweight scanner consistent for every supported encoding, and map each decoded character back to its source byte range.
+
 ## [0.1.3] - 2026-04-24
 
 - Add byte-native lightweight scanning for non-UTF-8 `.ma` inputs so scan paths avoid whole-file decoded text and large source offset maps.
