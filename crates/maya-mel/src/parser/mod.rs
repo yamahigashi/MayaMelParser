@@ -552,14 +552,9 @@ impl RangeMapper for SourceViewRangeMapper<'_> {
     }
 }
 
-struct SourceMapRangeMapper<'a> {
-    source_map: &'a SourceMap,
-}
-
-impl RangeMapper for SourceMapRangeMapper<'_> {
+impl RangeMapper for decode::OffsetMap {
     fn map_range(&self, range: TextRange) -> TextRange {
-        self.source_map
-            .source_range_from_display_range(usize::from(range.start())..usize::from(range.end()))
+        self.map_range(range)
     }
 }
 
@@ -618,17 +613,12 @@ fn parse_decoded_source(decoded: decode::DecodedSource<'_>, options: ParseOption
     let source_map = decoded.offset_map.source_map();
     let mut parse = parse_owned_source(
         decoded.text.into_owned(),
-        source_map.clone(),
+        source_map,
         decoded.encoding,
         decoded.diagnostics,
         options,
     );
-    remap_parse_ranges_with_mapper(
-        &mut parse,
-        &SourceMapRangeMapper {
-            source_map: &source_map,
-        },
-    );
+    remap_parse_ranges_with_mapper(&mut parse, &decoded.offset_map);
     parse
 }
 
@@ -639,17 +629,12 @@ fn parse_shared_decoded_source(
     let source_map = decoded.offset_map.source_map();
     let mut parse = parse_shared_source_text(
         Arc::from(decoded.text.into_owned()),
-        source_map.clone(),
+        source_map,
         decoded.encoding,
         decoded.diagnostics,
         options,
     );
-    remap_shared_parse_ranges_with_mapper(
-        &mut parse,
-        &SourceMapRangeMapper {
-            source_map: &source_map,
-        },
-    );
+    remap_shared_parse_ranges_with_mapper(&mut parse, &decoded.offset_map);
     parse
 }
 
@@ -657,17 +642,12 @@ fn parse_owned_decoded_source(decoded: decode::DecodedOwnedSource, options: Pars
     let source_map = decoded.offset_map.source_map();
     let mut parse = parse_owned_source(
         decoded.text,
-        source_map.clone(),
+        source_map,
         decoded.encoding,
         decoded.diagnostics,
         options,
     );
-    remap_parse_ranges_with_mapper(
-        &mut parse,
-        &SourceMapRangeMapper {
-            source_map: &source_map,
-        },
-    );
+    remap_parse_ranges_with_mapper(&mut parse, &decoded.offset_map);
     parse
 }
 

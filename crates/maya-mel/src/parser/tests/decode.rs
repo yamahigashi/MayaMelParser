@@ -513,3 +513,58 @@ fn parses_command_statement_with_flags() {
         _ => panic!("expected command statement"),
     }
 }
+
+#[test]
+fn lookup_matches_decoder() {
+    fn reference(bytes: &[u8], encoding: SourceEncoding) -> Option<char> {
+        if bytes == [0x80] && matches!(encoding, SourceEncoding::Cp949 | SourceEncoding::Cp950) {
+            return Some(char::from(0x80));
+        }
+        if let [lead, trail] = *bytes {
+            let pair = u16::from_be_bytes([lead, trail]);
+            if let Some(mapped) = crate::parser::windows_mapping::override_mapping(encoding, pair) {
+                return mapped;
+            }
+        }
+        let mut decoder = (match encoding {
+            SourceEncoding::Utf8 => encoding_rs::UTF_8,
+            SourceEncoding::Cp932 => encoding_rs::SHIFT_JIS,
+            SourceEncoding::Gbk => encoding_rs::GBK,
+            SourceEncoding::Cp949 => encoding_rs::EUC_KR,
+            SourceEncoding::Cp950 => encoding_rs::BIG5,
+            SourceEncoding::Windows1252 => encoding_rs::WINDOWS_1252,
+        })
+        .new_decoder_without_bom_handling();
+        let mut output = [0; 8];
+        let (result, _, written) =
+            decoder.decode_to_utf8_without_replacement(bytes, &mut output, true);
+        if result != encoding_rs::DecoderResult::InputEmpty {
+            return None;
+        }
+        let mut chars = std::str::from_utf8(&output[..written]).ok()?.chars();
+        let ch = chars.next()?;
+        chars.next().is_none().then_some(ch)
+    }
+
+    for encoding in [
+        SourceEncoding::Cp932,
+        SourceEncoding::Gbk,
+        SourceEncoding::Cp949,
+        SourceEncoding::Cp950,
+        SourceEncoding::Windows1252,
+    ] {
+        let check = |bytes: &[u8]| {
+            assert_eq!(
+                crate::parser::decode::decode_character(bytes, encoding),
+                reference(bytes, encoding),
+                "{encoding:?} {bytes:02x?}"
+            );
+        };
+        for lead in 0x80..=0xff {
+            check(&[lead]);
+            for trail in 0..=0xff {
+                check(&[lead, trail]);
+            }
+        }
+    }
+}

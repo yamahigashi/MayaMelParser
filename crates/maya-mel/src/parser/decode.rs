@@ -1,7 +1,7 @@
 use encoding_rs::{Encoding, GBK, SHIFT_JIS};
 use std::borrow::Cow;
 use std::str::Utf8Error;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use mel_syntax::{SourceMapEdit, TextRange, range_end, range_start, text_range};
 
@@ -22,6 +22,39 @@ pub(crate) struct DecodedOwnedSource {
 }
 
 #[derive(Debug, Clone)]
+struct EditRun {
+    source_start: usize,
+    display_start: usize,
+    source_width: usize,
+    display_width: usize,
+    count: usize,
+}
+
+impl EditRun {
+    fn source_offset(&self, display: usize) -> u32 {
+        let distance = display - self.display_start;
+        let run_len = self.count * self.display_width;
+        let source = if distance >= run_len {
+            self.source_start + self.count * self.source_width + (distance - run_len)
+        } else {
+            self.source_start + distance.div_ceil(self.display_width) * self.source_width
+        };
+        source as u32
+    }
+
+    fn edit(&self, index: usize) -> SourceMapEdit {
+        let source = self.source_start + index * self.source_width;
+        let display = self.display_start + index * self.display_width;
+        SourceMapEdit::new(
+            source as u32,
+            (source + self.source_width) as u32,
+            display as u32,
+            (display + self.display_width) as u32,
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
 enum OffsetMapKind {
     Identity {
         len: usize,
@@ -30,7 +63,47 @@ enum OffsetMapKind {
         source_len: usize,
         display_len: usize,
         edits: Arc<[SourceMapEdit]>,
+        index: Option<RunIndex>,
     },
+}
+
+#[derive(Debug, Clone)]
+struct RunIndex {
+    runs: Vec<EditRun>,
+    blocks: Vec<usize>,
+}
+
+impl RunIndex {
+    fn new(runs: Vec<EditRun>) -> Self {
+        let mut blocks = Vec::new();
+        for (index, run) in runs.iter().enumerate() {
+            let block = run.display_start / DISPLAY_BLOCK;
+            if blocks.len() <= block {
+                blocks.resize(block + 1, index);
+            }
+        }
+        Self { runs, blocks }
+    }
+
+    fn source_offset(&self, display: usize) -> u32 {
+        let block = display / DISPLAY_BLOCK;
+        let start = self
+            .blocks
+            .get(block)
+            .copied()
+            .unwrap_or(self.runs.len())
+            .saturating_sub(1);
+        let end = self
+            .blocks
+            .get(block + 1)
+            .copied()
+            .unwrap_or(self.runs.len());
+        let runs = &self.runs[start..end];
+        let count = runs.partition_point(|run| run.display_start <= display);
+        runs[..count]
+            .last()
+            .map_or(display as u32, |run| run.source_offset(display))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -54,7 +127,11 @@ impl OffsetMap {
                 source_len,
                 display_len,
                 edits,
-            } => sparse_display_to_source(*source_len, *display_len, edits, offset as usize),
+                index,
+            } => match index {
+                Some(index) => index.source_offset((offset as usize).min(*display_len)),
+                None => sparse_display_to_source(*source_len, *display_len, edits, offset as usize),
+            },
         }
     }
 
@@ -72,6 +149,7 @@ impl OffsetMap {
                 source_len,
                 display_len,
                 edits,
+                ..
             } => mel_syntax::SourceMap::from_sparse_edits(
                 *source_len,
                 *display_len,
@@ -321,22 +399,26 @@ fn decode_lossy_utf8_with_error(
     }
 }
 
+const DISPLAY_BLOCK: usize = 256;
+
 fn decode_characters(input: &[u8], encoding: SourceEncoding) -> (String, OffsetMap, bool) {
     let mut text = String::with_capacity(input.len());
-    let mut edits = Vec::new();
+    let mut runs: Vec<EditRun> = Vec::new();
+    let mut edit_count = 0;
+    let table = legacy_table(encoding);
     let mut offset = 0;
     let mut had_errors = false;
     while offset < input.len() {
         let bytes = &input[offset..];
-        let ascii = Encoding::ascii_valid_up_to(bytes);
-        if ascii > 0 {
+        if bytes[0].is_ascii() {
+            let ascii = Encoding::ascii_valid_up_to(bytes);
             text.push_str(std::str::from_utf8(&bytes[..ascii]).expect("ASCII run"));
             offset += ascii;
             continue;
         }
         let width = character_width(bytes, encoding);
         let start = text.len();
-        let ch = decode_character(&bytes[..width], encoding).unwrap_or_else(|| {
+        let ch = lookup_character(&bytes[..width], table).unwrap_or_else(|| {
             had_errors = true;
             match encoding {
                 SourceEncoding::Utf8 => char::REPLACEMENT_CHARACTER,
@@ -346,23 +428,52 @@ fn decode_characters(input: &[u8], encoding: SourceEncoding) -> (String, OffsetM
         });
         text.push(ch);
         if width != ch.len_utf8() || (encoding == SourceEncoding::Utf8 && width > 1) {
-            edits.push(SourceMapEdit::new(
-                offset as u32,
-                (offset + width) as u32,
-                start as u32,
-                text.len() as u32,
-            ));
+            let display_width = ch.len_utf8();
+            if let Some(run) = runs.last_mut().filter(|run| {
+                run.source_width == width
+                    && run.display_width == display_width
+                    && run.source_start + run.count * width == offset
+            }) {
+                run.count += 1;
+            } else {
+                runs.push(EditRun {
+                    source_start: offset,
+                    display_start: start,
+                    source_width: width,
+                    display_width,
+                    count: 1,
+                });
+            }
+            edit_count += 1;
         }
         offset += width;
     }
-    let map = if edits.is_empty() {
+    let map = if runs.is_empty() {
         OffsetMap::identity(input.len())
     } else {
+        let mut run_index = 0;
+        let mut within_run = 0;
+        let edits = (0..edit_count)
+            .map(|_| {
+                let run = &runs[run_index];
+                let edit = run.edit(within_run);
+                within_run += 1;
+                if within_run == run.count {
+                    run_index += 1;
+                    within_run = 0;
+                }
+                edit
+            })
+            .collect();
         OffsetMap {
             kind: OffsetMapKind::Sparse {
                 source_len: input.len(),
                 display_len: text.len(),
-                edits: edits.into(),
+                edits,
+                index: (input.len().max(text.len()) <= u32::MAX as usize
+                    && text.len() / DISPLAY_BLOCK <= edit_count
+                    && runs.len() <= edit_count / 4)
+                    .then(|| RunIndex::new(runs)),
             },
         }
     };
@@ -398,10 +509,49 @@ pub(super) fn character_width(bytes: &[u8], encoding: SourceEncoding) -> usize {
     }
 }
 
-fn decode_character(bytes: &[u8], encoding: SourceEncoding) -> Option<char> {
-    if encoding == SourceEncoding::Utf8 {
-        return std::str::from_utf8(bytes).ok()?.chars().next();
+#[cfg(test)]
+pub(super) fn decode_character(bytes: &[u8], encoding: SourceEncoding) -> Option<char> {
+    lookup_character(bytes, legacy_table(encoding))
+}
+
+fn legacy_table(encoding: SourceEncoding) -> Option<&'static [Option<char>]> {
+    type Table = OnceLock<Box<[Option<char>]>>;
+    static CP932: Table = OnceLock::new();
+    static GBK_TABLE: Table = OnceLock::new();
+    static CP949: Table = OnceLock::new();
+    static CP950: Table = OnceLock::new();
+    static WINDOWS1252: Table = OnceLock::new();
+
+    let table = match encoding {
+        SourceEncoding::Cp932 => &CP932,
+        SourceEncoding::Gbk => &GBK_TABLE,
+        SourceEncoding::Cp949 => &CP949,
+        SourceEncoding::Cp950 => &CP950,
+        SourceEncoding::Windows1252 => &WINDOWS1252,
+        SourceEncoding::Utf8 => return None,
     }
+    .get_or_init(|| {
+        let singles = (0x80..=0xff).map(|byte| decode_legacy_character(&[byte], encoding));
+        let pairs =
+            (0x8000u16..=0xffff).map(|pair| decode_legacy_character(&pair.to_be_bytes(), encoding));
+        singles.chain(pairs).collect()
+    });
+    Some(table)
+}
+
+fn lookup_character(bytes: &[u8], table: Option<&[Option<char>]>) -> Option<char> {
+    let Some(table) = table else {
+        return std::str::from_utf8(bytes).ok()?.chars().next();
+    };
+    let index = match *bytes {
+        [byte] => usize::from(byte - 0x80),
+        [lead, trail] => 128 + usize::from(u16::from_be_bytes([lead, trail]) - 0x8000),
+        _ => unreachable!(),
+    };
+    table[index]
+}
+
+fn decode_legacy_character(bytes: &[u8], encoding: SourceEncoding) -> Option<char> {
     if bytes == [0x80] && matches!(encoding, SourceEncoding::Cp949 | SourceEncoding::Cp950) {
         return Some(char::from(0x80));
     }
@@ -444,5 +594,86 @@ fn encoding_rs_encoding(encoding: SourceEncoding) -> &'static Encoding {
         SourceEncoding::Cp949 => encoding_rs::EUC_KR,
         SourceEncoding::Cp950 => encoding_rs::BIG5,
         SourceEncoding::Windows1252 => encoding_rs::WINDOWS_1252,
+    }
+}
+
+#[cfg(test)]
+mod index_equivalence {
+    use super::*;
+
+    const ASCII: &[u8] = b"x";
+    const HALF_WIDTH_KANA: &[u8] = &[0xb1];
+    const KANJI: &[u8] = &[0x93, 0xfa];
+
+    fn check(groups: &[(&[u8], usize)], indexed: bool) {
+        let mut input = Vec::new();
+        let mut expected = Vec::new();
+        let mut display_len = 0;
+        for &(bytes, count) in groups {
+            let width = if bytes == ASCII { 1 } else { 3 };
+            for _ in 0..count {
+                let source_start = input.len();
+                input.extend_from_slice(bytes);
+                if width != bytes.len() {
+                    expected.push(SourceMapEdit::new(
+                        source_start as u32,
+                        input.len() as u32,
+                        display_len as u32,
+                        (display_len + width) as u32,
+                    ));
+                }
+                display_len += width;
+            }
+        }
+
+        let (text, map, had_errors) = decode_characters(&input, SourceEncoding::Cp932);
+        assert!(!had_errors);
+        assert_eq!(text.len(), display_len);
+        let OffsetMapKind::Sparse { edits, index, .. } = &map.kind else {
+            panic!("expected sparse edits");
+        };
+        assert_eq!(index.is_some(), indexed);
+        assert_eq!(edits.as_ref(), expected.as_slice());
+        for offset in 0..=display_len + 2 {
+            assert_eq!(
+                map.map_offset(offset as u32),
+                sparse_display_to_source(input.len(), display_len, &expected, offset),
+                "display offset {offset}, indexed {indexed}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_index_matches_sparse_lookup_across_blocks() {
+        for prefix in [DISPLAY_BLOCK - 1, DISPLAY_BLOCK, DISPLAY_BLOCK + 1] {
+            check(
+                &[
+                    (ASCII, prefix),
+                    (KANJI, 300),
+                    (ASCII, 600),
+                    (HALF_WIDTH_KANA, 300),
+                ],
+                true,
+            );
+        }
+        check(&[(ASCII, DISPLAY_BLOCK * 8), (KANJI, 4)], false);
+        check(&[(KANJI, 2), (HALF_WIDTH_KANA, 2)], false);
+    }
+
+    #[test]
+    fn run_index_matches_sparse_lookup_for_generated_streams() {
+        let mut state = 20261205u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            state >> 16
+        };
+        for _ in 0..96 {
+            let mut groups = vec![(KANJI, 8)];
+            for _ in 0..24 {
+                let bytes = [ASCII, HALF_WIDTH_KANA, KANJI][next() as usize % 3];
+                groups.push((bytes, 4 + next() as usize % 24));
+            }
+            check(&groups, true);
+        }
     }
 }
