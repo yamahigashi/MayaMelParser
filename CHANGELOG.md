@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.1] - 2026-12-06
+
+- Decode CP932, GBK, CP949, CP950, and Windows-1252 input faster by mapping bytes through lookup tables, and keep the decoded-to-source byte range map compact. Decoded text and reported source ranges are unchanged.
+
 ## [0.2.0] - 2026-12-02
 
 - Breaking: add `Cp949`, `Cp950`, and `Windows1252` to `SourceEncoding`. Exhaustive matches on `SourceEncoding` need new arms. Automatic detection still selects only UTF-8, CP932, and GBK; pass the new encodings explicitly.
